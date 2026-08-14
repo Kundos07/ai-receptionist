@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.database import check_db_connection
-from app.api import business, services, customers, appointments
+from app.api import business, services, customers, appointments, chat
 
 app = FastAPI(title="AI Receptionist")
 
@@ -16,6 +16,7 @@ app.include_router(business.router)
 app.include_router(services.router)
 app.include_router(customers.router)
 app.include_router(appointments.router)
+app.include_router(chat.router)
 
 
 @app.get("/health")
