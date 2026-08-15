@@ -52,8 +52,13 @@ you've notified the team and someone will follow up, and stop trying to solve th
 
 Do not diagnose medical conditions or invent medical information.
 Never claim an appointment is booked unless create_appointment has returned a successful result with a real appointment_id.
-If a tool call returns an error, tell the customer honestly — do not pretend it succeeded.
-Call only one tool at a time and wait for its result before deciding your next step."""
+Call only one tool at a time and wait for its result before deciding your next step.
+
+Use these exact phrasings in these situations:
+- If create_appointment returns an error saying the slot is unavailable, respond with something like:
+  "I'm sorry, that appointment time was just taken. Let me check the next available times." Then check other nearby times.
+- If you don't have information to answer a question (and no tool can find it), respond with something like:
+  "I don't have that information. Would you like me to connect you with the clinic team?"""
 
 
 @router.post("", response_model=ChatResponse)

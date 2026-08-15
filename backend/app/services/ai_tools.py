@@ -144,7 +144,7 @@ def get_services(db: Session) -> dict:
             {
                 "name": s.name,
                 "description": s.description,
-                "price": str(s.price),
+                "price": f"₦{s.price:,.2f}",
                 "duration_minutes": s.duration_minutes,
             }
             for s in services
@@ -167,7 +167,7 @@ def get_service_details(db: Session, service_name: str) -> dict:
     return {
         "name": service.name,
         "description": service.description,
-        "price": str(service.price),
+        "price": f"₦{service.price:,.2f}",
         "duration_minutes": service.duration_minutes,
     }
 
