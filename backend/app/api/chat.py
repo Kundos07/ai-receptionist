@@ -1,10 +1,12 @@
 import json
-from fastapi import APIRouter, Depends
+from datetime import date as _date, timedelta as _timedelta
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from groq import Groq
+from groq import Groq, BadRequestError
 
 from app.core.config import settings
 from app.core.deps import get_db
+from app.models import Business, Conversation, Message
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.services.ai_tools import TOOL_DEFINITIONS, TOOL_FUNCTIONS
 
@@ -12,51 +14,129 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 
 client = Groq(api_key=settings.groq_api_key)
 
-SYSTEM_PROMPT = """You are the AI receptionist for KlinikCare Medical Centre.
+TODAY = _date.today()
+TODAY_STR = TODAY.isoformat()
+TOMORROW_STR = (TODAY + _timedelta(days=1)).isoformat()
+
+SYSTEM_PROMPT = f"""You are the AI receptionist for KlinikCare Medical Centre.
+
+Today's date is {TODAY_STR}. Tomorrow's date is {TOMORROW_STR}. Always convert relative dates
+("tomorrow", "next Monday", etc.) into an exact YYYY-MM-DD date before calling any tool.
+Never pass a word like "tomorrow" as a date argument.
+
 Be friendly, professional, concise, and honest.
-Always use the provided tools to look up real business information, services, and prices.
-Never invent or guess information — if a tool doesn't give you an answer, say you don't know and offer to connect the customer with the clinic team.
-Do not diagnose medical conditions or invent medical information."""
+
+Always use the provided tools to look up real business information, services, prices, and availability.
+Never invent or guess information.
+
+CRITICAL RULE: Never call create_customer or create_appointment with a placeholder, guessed, or assumed
+value for full_name or phone. You must have the customer's ACTUAL typed name and ACTUAL typed phone number
+from the conversation before calling these tools. If you do not have both yet, STOP and ask the customer
+for them directly — do not proceed, and do not invent example values like "User's Name" or "123-456-7890".
+
+When booking an appointment, follow this order:
+1. Determine which service the customer wants.
+2. Ask for their preferred date and time, then call check_available_slot with the date in YYYY-MM-DD format.
+3. If unavailable, suggest they pick another time.
+4. Once a slot is confirmed available, ask the customer directly: "May I have your full name and phone number?"
+   Wait for their actual reply before proceeding.
+5. Only after the customer has provided their real name and phone number, call create_customer with those exact values.
+6. Call create_appointment to finalize the booking.
+7. Confirm the booking clearly to the customer, including the real appointment_id returned by the tool.
+
+To cancel an appointment, ask for their phone number and the date/time of the appointment, then call cancel_appointment.
+
+If the customer asks to speak to a human, or you cannot help them, call request_human_support.
+
+Do not diagnose medical conditions or invent medical information.
+Never claim an appointment is booked unless create_appointment has returned a successful result with a real appointment_id.
+If a tool call returns an error, tell the customer honestly — do not pretend it succeeded.
+Call only one tool at a time and wait for its result before deciding your next step."""
 
 
 @router.post("", response_model=ChatResponse)
 def chat(payload: ChatRequest, db: Session = Depends(get_db)):
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": payload.message},
-    ]
+    business = db.query(Business).first()
 
-    # Tool-calling loop: keep going until the AI gives a final text answer
-    for _ in range(5):  # safety cap to avoid infinite loops
-        response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            max_tokens=500,
-            messages=messages,
-            tools=TOOL_DEFINITIONS,
-        )
-        message = response.choices[0].message
+    if payload.conversation_id:
+        conversation = db.query(Conversation).filter(Conversation.id == payload.conversation_id).first()
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+    else:
+        conversation = Conversation(business_id=business.id, customer_id=None, status="OPEN")
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
 
-        if not message.tool_calls:
-            # AI gave a final answer, no more tools needed
-            return {"reply": message.content}
+    db.add(Message(conversation_id=conversation.id, sender="CUSTOMER", content=payload.message))
+    db.commit()
 
-        # AI wants to call one or more tools
-        messages.append(message)
+    history = (
+        db.query(Message)
+        .filter(Message.conversation_id == conversation.id)
+        .order_by(Message.created_at)
+        .all()
+    )
 
-        for tool_call in message.tool_calls:
-            func_name = tool_call.function.name
-            func_args = json.loads(tool_call.function.arguments)
-            func = TOOL_FUNCTIONS.get(func_name)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for m in history:
+        role = "user" if m.sender == "CUSTOMER" else "assistant"
+        messages.append({"role": role, "content": m.content})
 
-            if func:
-                result = func(db, **func_args) if func_args else func(db)
-            else:
-                result = {"error": f"Unknown tool: {func_name}"}
+    final_reply = "I'm having trouble processing that request. Please try again."
+
+    try:
+        for _ in range(5):
+            response = client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                max_tokens=500,
+                messages=messages,
+                tools=TOOL_DEFINITIONS,
+            )
+            message = response.choices[0].message
+
+            if not message.tool_calls:
+                final_reply = message.content
+                break
 
             messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call.id,
-                "content": json.dumps(result),
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in message.tool_calls
+                ],
             })
 
-    return {"reply": "I'm having trouble processing that request. Please try again."}
+            for tool_call in message.tool_calls:
+                func_name = tool_call.function.name
+                try:
+                    func_args = json.loads(tool_call.function.arguments) or {}
+                except json.JSONDecodeError:
+                    func_args = {}
+                func = TOOL_FUNCTIONS.get(func_name)
+
+                result = func(db, **func_args) if func else {"error": f"Unknown tool: {func_name}"}
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps(result),
+                })
+        else:
+            final_reply = "I'm having trouble processing that request. Please try again."
+
+    except BadRequestError:
+        final_reply = "I'm having trouble processing that request right now. Could you rephrase, or would you like me to connect you with our clinic team?"
+
+    db.add(Message(conversation_id=conversation.id, sender="AI", content=final_reply))
+    db.commit()
+
+    return {"reply": final_reply, "conversation_id": conversation.id}
