@@ -6,7 +6,7 @@ from groq import Groq, BadRequestError
 
 from app.core.config import settings
 from app.core.deps import get_db
-from app.models import Business, Conversation, Message
+from app.models import Business, Conversation, Message, Customer
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.services.ai_tools import TOOL_DEFINITIONS, TOOL_FUNCTIONS
 
@@ -46,7 +46,9 @@ When booking an appointment, follow this order:
 
 To cancel an appointment, ask for their phone number and the date/time of the appointment, then call cancel_appointment.
 
-If the customer asks to speak to a human, or you cannot help them, call request_human_support.
+If the customer explicitly asks to speak to a human/person/staff member, or if you cannot help them after
+reasonable attempts, call request_human_support with a brief reason. After calling it, tell the customer
+you've notified the team and someone will follow up, and stop trying to solve the issue yourself.
 
 Do not diagnose medical conditions or invent medical information.
 Never claim an appointment is booked unless create_appointment has returned a successful result with a real appointment_id.
@@ -68,6 +70,15 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(conversation)
 
+    # If a conversation is already flagged for human attention, don't let the AI keep responding
+    if conversation.status == "HUMAN_REQUIRED":
+        db.add(Message(conversation_id=conversation.id, sender="CUSTOMER", content=payload.message))
+        db.commit()
+        reply = "Thanks for the extra details — a member of our team has been notified and will follow up with you shortly."
+        db.add(Message(conversation_id=conversation.id, sender="AI", content=reply))
+        db.commit()
+        return {"reply": reply, "conversation_id": conversation.id}
+
     db.add(Message(conversation_id=conversation.id, sender="CUSTOMER", content=payload.message))
     db.commit()
 
@@ -84,6 +95,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)):
         messages.append({"role": role, "content": m.content})
 
     final_reply = "I'm having trouble processing that request. Please try again."
+    escalated = False
 
     try:
         for _ in range(5):
@@ -124,6 +136,17 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)):
                 func = TOOL_FUNCTIONS.get(func_name)
 
                 result = func(db, **func_args) if func else {"error": f"Unknown tool: {func_name}"}
+
+                # Link the conversation to the customer as soon as we know who they are
+                if func_name == "create_customer" and "customer_id" in result:
+                    conversation.customer_id = result["customer_id"]
+                    db.commit()
+
+                # Mark the conversation for human attention
+                if func_name == "request_human_support":
+                    conversation.status = "HUMAN_REQUIRED"
+                    db.commit()
+                    escalated = True
 
                 messages.append({
                     "role": "tool",
